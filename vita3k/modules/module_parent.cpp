@@ -52,60 +52,88 @@ static std::string preread_key(const fs::path &host_path) {
     return string_utils::tolower(host_path.lexically_normal().generic_string());
 }
 
+static bool read_magic(const fs::path &path, uint32_t &magic) {
+    std::ifstream in(path, std::ios::binary);
+    return in && in.read(reinterpret_cast<char *>(&magic), sizeof(magic));
+}
+
 void preread_app_modules(EmuEnvState &emuenv) {
     constexpr size_t MAX_PREREAD_BYTES = 768ull * 1024 * 1024;
+    constexpr uint32_t SCE_MAGIC_LE = 0x00454353; // "SCE\0"
+    constexpr uint32_t ELF_MAGIC_LE = 0x464C457F; // "\x7FELF"
     const std::lock_guard<std::mutex> lock(preread_modules_mutex);
     preread_modules.clear();
 
     const fs::path app_dir = device::construct_emulated_path(VitaIoDevice::ux0, fs::path("app") / emuenv.io.app_path, emuenv.vita_fs_path);
-    std::error_code ec;
-    if (!fs::is_directory(app_dir, ec))
-        return;
-
     const fs::path dump_dir = device::construct_emulated_path(VitaIoDevice::ux0, fs::path("dump") / emuenv.io.title_id, emuenv.vita_fs_path);
-    size_t total = 0, count = 0, dumped = 0;
-    for (auto it = fs::recursive_directory_iterator(app_dir, fs::directory_options::skip_permission_denied, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
-        if (!it->is_regular_file(ec))
-            continue;
-        const auto ext = string_utils::tolower(it->path().extension().string());
-        if (ext != ".suprx" && ext != ".sprx")
-            continue;
+    // Every folder of the running game: the app, its patch and its additional content
+    const std::vector<std::pair<fs::path, fs::path>> roots = {
+        { app_dir, dump_dir },
+        { device::construct_emulated_path(VitaIoDevice::ux0, fs::path("patch") / emuenv.io.title_id, emuenv.vita_fs_path), dump_dir / "patch" },
+        { device::construct_emulated_path(VitaIoDevice::ux0, fs::path("addcont") / emuenv.io.title_id, emuenv.vita_fs_path), dump_dir / "addcont" },
+    };
 
-        vfs::FileBuffer buf;
-        if (!fs_utils::read_data(it->path(), buf))
+    size_t total = 0, count = 0, found = 0, dumped = 0, failed = 0;
+    for (const auto &[root, out_root] : roots) {
+        std::error_code ec;
+        if (!fs::is_directory(root, ec))
             continue;
-        buf = decrypt_fself(buf, emuenv.license.rif[emuenv.io.title_id].key, nullptr);
-        if (buf.empty()) {
-            LOG_WARN("Preread: failed to decrypt {}", it->path().string());
-            continue;
-        }
-        // Dump the module as a plain ELF to ux0:dump/<title id>/, keeping the folder layout
-        {
-            fs::path dump_file = dump_dir / it->path().lexically_relative(app_dir);
+        const bool is_app = root == app_dir;
+        for (auto it = fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+            std::error_code fec;
+            if (!it->is_regular_file(fec))
+                continue;
+            // Any SELF or ELF, whatever its name or folder
+            uint32_t magic = 0;
+            if (!read_magic(it->path(), magic) || (magic != SCE_MAGIC_LE && magic != ELF_MAGIC_LE))
+                continue;
+            ++found;
+
+            vfs::FileBuffer buf;
+            if (!fs_utils::read_data(it->path(), buf)) {
+                ++failed;
+                LOG_WARN("Dump: failed to read {}", fs_utils::path_to_utf8(it->path()));
+                continue;
+            }
+            if (magic == SCE_MAGIC_LE) {
+                buf = decrypt_fself(buf, emuenv.license.rif[emuenv.io.title_id].key, nullptr);
+                if (buf.empty()) {
+                    ++failed;
+                    LOG_WARN("Dump: failed to decrypt {}", fs_utils::path_to_utf8(it->path()));
+                    continue;
+                }
+            }
+
+            // Dump as a plain ELF to ux0:dump/<title id>/, keeping the folder layout
+            fs::path dump_file = out_root / it->path().lexically_relative(root);
             dump_file.replace_extension(".elf");
             const std::vector<uint8_t> elf = self_to_elf(buf.data(), buf.size());
-            std::error_code dump_ec;
             if (elf.empty()) {
-                LOG_WARN("Dump: failed to convert {} to ELF", it->path().string());
-            } else if (!(fs::exists(dump_file, dump_ec) && fs::file_size(dump_file, dump_ec) == elf.size())) {
-                fs::create_directories(dump_file.parent_path(), dump_ec);
+                ++failed;
+                LOG_WARN("Dump: failed to convert {} to ELF", fs_utils::path_to_utf8(it->path()));
+            } else if (!(fs::exists(dump_file, fec) && fs::file_size(dump_file, fec) == elf.size())) {
+                fs::create_directories(dump_file.parent_path(), fec);
                 std::ofstream out(dump_file, std::ios::binary | std::ios::trunc);
                 if (out && out.write(reinterpret_cast<const char *>(elf.data()), elf.size())) {
                     ++dumped;
                     LOG_INFO("Dumped {}", fs_utils::path_to_utf8(dump_file));
                 } else {
+                    ++failed;
                     LOG_WARN("Dump: failed to write {}", fs_utils::path_to_utf8(dump_file));
                 }
             }
-        }
 
-        if (total + buf.size() > MAX_PREREAD_BYTES)
-            continue; // over the cache limit: dumped, but loads normally later
-        total += buf.size();
-        ++count;
-        preread_modules.emplace(preread_key(it->path()), std::move(buf));
+            // Keep the app's modules in memory for their loads
+            const auto ext = string_utils::tolower(it->path().extension().string());
+            if (!is_app || (ext != ".suprx" && ext != ".sprx") || total + buf.size() > MAX_PREREAD_BYTES)
+                continue;
+            total += buf.size();
+            ++count;
+            preread_modules.emplace(preread_key(it->path()), std::move(buf));
+        }
     }
-    LOG_INFO("Preread {} app modules ({} MB) at boot, {} newly dumped to {}", count, total / (1024 * 1024), dumped, fs_utils::path_to_utf8(dump_dir));
+    LOG_INFO("Dump: {} SELF/ELF found, {} newly dumped, {} failed, to {}", found, dumped, failed, fs_utils::path_to_utf8(dump_dir));
+    LOG_INFO("Preread {} app modules ({} MB) at boot", count, total / (1024 * 1024));
 }
 
 static constexpr bool LOG_UNK_NIDS_ALWAYS = false;
