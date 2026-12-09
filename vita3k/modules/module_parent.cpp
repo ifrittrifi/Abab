@@ -40,6 +40,7 @@
 
 #include <unordered_set>
 
+#include <fstream>
 #include <mutex>
 #include <unordered_map>
 
@@ -61,7 +62,8 @@ void preread_app_modules(EmuEnvState &emuenv) {
     if (!fs::is_directory(app_dir, ec))
         return;
 
-    size_t total = 0, count = 0;
+    const fs::path dump_dir = device::construct_emulated_path(VitaIoDevice::ux0, fs::path("dump") / emuenv.io.title_id, emuenv.vita_fs_path);
+    size_t total = 0, count = 0, dumped = 0;
     for (auto it = fs::recursive_directory_iterator(app_dir, fs::directory_options::skip_permission_denied, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
         if (!it->is_regular_file(ec))
             continue;
@@ -77,15 +79,33 @@ void preread_app_modules(EmuEnvState &emuenv) {
             LOG_WARN("Preread: failed to decrypt {}", it->path().string());
             continue;
         }
-        if (total + buf.size() > MAX_PREREAD_BYTES) {
-            LOG_WARN("Preread: memory limit reached, remaining modules load normally");
-            break;
+        // Dump the module as a plain ELF to ux0:dump/<title id>/, keeping the folder layout
+        {
+            fs::path dump_file = dump_dir / it->path().lexically_relative(app_dir);
+            dump_file.replace_extension(".elf");
+            const std::vector<uint8_t> elf = self_to_elf(buf.data(), buf.size());
+            std::error_code dump_ec;
+            if (elf.empty()) {
+                LOG_WARN("Dump: failed to convert {} to ELF", it->path().string());
+            } else if (!(fs::exists(dump_file, dump_ec) && fs::file_size(dump_file, dump_ec) == elf.size())) {
+                fs::create_directories(dump_file.parent_path(), dump_ec);
+                std::ofstream out(dump_file, std::ios::binary | std::ios::trunc);
+                if (out && out.write(reinterpret_cast<const char *>(elf.data()), elf.size())) {
+                    ++dumped;
+                    LOG_INFO("Dumped {}", fs_utils::path_to_utf8(dump_file));
+                } else {
+                    LOG_WARN("Dump: failed to write {}", fs_utils::path_to_utf8(dump_file));
+                }
+            }
         }
+
+        if (total + buf.size() > MAX_PREREAD_BYTES)
+            continue; // over the cache limit: dumped, but loads normally later
         total += buf.size();
         ++count;
         preread_modules.emplace(preread_key(it->path()), std::move(buf));
     }
-    LOG_INFO("Preread {} app modules ({} MB) at boot", count, total / (1024 * 1024));
+    LOG_INFO("Preread {} app modules ({} MB) at boot, {} newly dumped to {}", count, total / (1024 * 1024), dumped, fs_utils::path_to_utf8(dump_dir));
 }
 
 static constexpr bool LOG_UNK_NIDS_ALWAYS = false;

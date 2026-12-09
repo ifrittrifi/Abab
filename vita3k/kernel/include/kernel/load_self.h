@@ -22,6 +22,7 @@
 #include <util/types.h>
 
 #include <string>
+#include <vector>
 
 struct KernelState;
 struct MemState;
@@ -36,6 +37,9 @@ struct ExportFunctions {
 };
 
 SceUID load_self(KernelState &kernel, MemState &mem, const void *self, const std::string &self_path, const fs::path &dump_path, uint16_t flags);
+// Converts a SELF (plain or decrypted) to a standalone ELF file image; an ELF input is returned as is,
+// an empty result means the input is not usable
+std::vector<uint8_t> self_to_elf(const uint8_t *data, size_t size);
 int unload_self(KernelState &kernel, MemState &mem, KernelModule &module);
 // Links the module's imports and registers its export libraries in their order, up to the first
 // that fails, which unlinks the imports again

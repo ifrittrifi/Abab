@@ -35,6 +35,7 @@
 #include <self.h>
 
 #include <cassert>
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
@@ -574,6 +575,54 @@ static void load_exports(KernelModule &kernel_module, const sce_module_info_raw 
 /**
  * \return Negative on failure
  */
+std::vector<uint8_t> self_to_elf(const uint8_t *data, size_t size) {
+    if (size < sizeof(Elf32_Ehdr))
+        return {};
+    if (memcmp(data, "\x7F" "ELF", 4) == 0)
+        return std::vector<uint8_t>(data, data + size);
+    if (size < sizeof(SCE_header))
+        return {};
+    const SCE_header &hdr = *reinterpret_cast<const SCE_header *>(data);
+    if (hdr.magic != 0x00454353 || hdr.elf_offset + sizeof(Elf32_Ehdr) > size)
+        return {};
+    Elf32_Ehdr ehdr;
+    memcpy(&ehdr, data + hdr.elf_offset, sizeof(ehdr));
+    if (memcmp(ehdr.e_ident, "\x7F" "ELF", 4) != 0)
+        return {};
+    const size_t phnum = ehdr.e_phnum;
+    if (hdr.phdr_offset + phnum * sizeof(Elf32_Phdr) > size || hdr.section_info_offset + phnum * sizeof(segment_info) > size)
+        return {};
+    const auto *phdrs = reinterpret_cast<const Elf32_Phdr *>(data + hdr.phdr_offset);
+    const auto *infos = reinterpret_cast<const segment_info *>(data + hdr.section_info_offset);
+
+    size_t out_size = ehdr.e_phoff + phnum * sizeof(Elf32_Phdr);
+    for (size_t i = 0; i < phnum; i++)
+        out_size = std::max<size_t>(out_size, static_cast<size_t>(phdrs[i].p_offset) + phdrs[i].p_filesz);
+    std::vector<uint8_t> out(out_size, 0);
+    ehdr.e_shoff = 0;
+    ehdr.e_shnum = 0;
+    ehdr.e_shstrndx = 0;
+    memcpy(out.data(), &ehdr, sizeof(ehdr));
+    memcpy(out.data() + ehdr.e_phoff, phdrs, phnum * sizeof(Elf32_Phdr));
+
+    for (size_t i = 0; i < phnum; i++) {
+        const Elf32_Phdr &ph = phdrs[i];
+        if (ph.p_filesz == 0)
+            continue;
+        if (infos[i].encryption != 2 || infos[i].offset + infos[i].length > size)
+            return {};
+        uint8_t *dst = out.data() + ph.p_offset;
+        if (infos[i].compression == 2) {
+            mz_ulong dest_bytes = ph.p_filesz;
+            if (mz_uncompress(dst, &dest_bytes, data + infos[i].offset, static_cast<mz_ulong>(infos[i].length)) != MZ_OK)
+                return {};
+        } else {
+            memcpy(dst, data + infos[i].offset, std::min<size_t>(ph.p_filesz, infos[i].length));
+        }
+    }
+    return out;
+}
+
 SceUID load_self(KernelState &kernel, MemState &mem, const void *self, const std::string &self_path, const fs::path &dump_path, uint16_t flags) {
     const uint8_t *const image_bytes = static_cast<const uint8_t *>(self);
     const SCE_header &self_header = *static_cast<const SCE_header *>(self);
